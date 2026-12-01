@@ -78,7 +78,8 @@ const SENTENCE_END_REGEX =
   /(?:[.!?]["')\]\u201d\u2019]*|[:\u3002\uff01\uff1f\uff1a]["')\]\u201d\u2019\u300d\u300f\u3011]*|(?<=[A-Za-z)\]"'\u201d\u2019])\.(?:\d{1,3}(?:[,\-\u2013]\d{1,3})*|[\u00b9\u00b2\u00b3\u2070-\u2079]+)|(?<=[A-Za-z\u00C0-\u024F])\.(?:\s*\[\d+(?:[,\-\u2013]\d+)*\]))$/u;
 const TRAILING_ABBREV_NON_END_REGEX =
   /\b(?:Fig|Figs|Eq|Eqs|Ref|Refs|Sec|Tab|Vol|No|pp|cf|vs|e\.g|i\.e|Dr|Prof|Mr|Mrs|Ms|St)\.$/i;
-const CJK_EDGE_REGEX = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/u;
+const CJK_EDGE_REGEX =
+  /[\u3000-\u303f\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/u;
 const BULLET_ITEM_START_REGEX = /^\s*[\u2022\u25cf\u25aa\u25e6]\s+/u;
 const NUMBERED_ITEM_START_REGEX =
   /^\s*(?:\[\d{1,4}\]|\(\d{1,2}\)|\d{1,2}\.)\s+(?:\p{Lu}|[\u3400-\u9fff])/u;
@@ -657,8 +658,30 @@ function shouldStartNewStructuredParagraph(
 ): boolean {
   const prevEndedSentence = endsSentence(prev.fullText);
   const currStartsCandidate = startsParagraphCandidate(curr.fullText);
-  const prevHeading = isStructuredHeadingLine(prev, prevRun);
-  const currHeading = isStructuredHeadingLine(curr, currRun);
+  const currIndent = curr.left - currRun.colLeft;
+  const currIndentThreshold = Math.max(currRun.medianFontSize * 0.55, 5);
+  const currIndented =
+    currIndent > currIndentThreshold && currIndent < currRun.colWidth * 0.45;
+
+  const sameColumnRun =
+    prev.pageIndex === curr.pageIndex && prev.runIndex === curr.runIndex;
+  const sameFontSize = Math.abs(curr.fontSize - prev.fontSize) <= 1.2;
+  const sameFontName =
+    !prev.fontName || !curr.fontName || prev.fontName === curr.fontName;
+
+  const isMidParagraphContinuation =
+    sameFontSize &&
+    isEquationOrMidParagraphContinuation(
+      prev.fullText,
+      curr.fullText,
+      currIndented,
+      prev.endsWithIgnorableBreak,
+    );
+
+  const prevHeading =
+    !isMidParagraphContinuation && isStructuredHeadingLine(prev, prevRun, curr);
+  const currHeading =
+    !isMidParagraphContinuation && isStructuredHeadingLine(curr, currRun, next);
 
   if (prevHeading || currHeading) {
     return true;
@@ -668,23 +691,24 @@ function shouldStartNewStructuredParagraph(
     return true;
   }
 
-  const currIndent = curr.left - currRun.colLeft;
-  const currIndentThreshold = Math.max(currRun.medianFontSize * 0.55, 5);
-  const currIndented =
-    currIndent > currIndentThreshold && currIndent < currRun.colWidth * 0.45;
+  if (isMidParagraphContinuation) {
+    return false;
+  }
 
   const prevShortThreshold = Math.max(
     prevRun.medianFontSize * 2.2,
     prevRun.colWidth * 0.12,
   );
   const prevRemaining = prevRun.colRight - prev.right;
+  const alignedWithWrappedRightMargin =
+    sameColumnRun &&
+    Math.abs(curr.right - prev.right) <= 4 &&
+    prevRemaining > prevShortThreshold;
   const prevMeaningfullyShort =
+    !alignedWithWrappedRightMargin &&
     prevRemaining > prevShortThreshold &&
     (prevRemaining > curr.firstWordWidth + prevRun.medianFontSize * 0.8 ||
       prevRemaining > prevRun.colWidth * 0.25);
-
-  const sameColumnRun =
-    prev.pageIndex === curr.pageIndex && prev.runIndex === curr.runIndex;
 
   if (!sameColumnRun) {
     if (!prevEndedSentence) {
@@ -714,7 +738,14 @@ function shouldStartNewStructuredParagraph(
     run.normalLineGap +
       Math.max(run.medianHeight * 0.5, run.medianFontSize * 0.45, 4.5);
 
-  if (largeGap) {
+  const isMidSentenceGap =
+    !prevEndedSentence &&
+    !currIndented &&
+    !prevMeaningfullyShort &&
+    sameFontSize &&
+    sameFontName;
+
+  if (largeGap && !isMidSentenceGap) {
     return true;
   }
   if (clearGap && (prevEndedSentence || prevMeaningfullyShort)) {
@@ -789,7 +820,11 @@ function shouldStartNewStructuredParagraph(
 function isStructuredHeadingLine(
   line: StructuredPageLine,
   run: ColumnRunMetrics,
+  nextLine?: StructuredPageLine,
 ): boolean {
+  if (line.endsWithIgnorableBreak) {
+    return false;
+  }
   const text = cleanInlineText(line.fullText);
   if (!text) {
     return false;
@@ -804,7 +839,13 @@ function isStructuredHeadingLine(
   ) {
     return true;
   }
+  const alignedWithNextWrappedMargin =
+    nextLine &&
+    nextLine.pageIndex === line.pageIndex &&
+    nextLine.runIndex === line.runIndex &&
+    Math.abs(nextLine.right - line.right) <= 4;
   if (
+    !alignedWithNextWrappedMargin &&
     isLikelyStandaloneHeading(text) &&
     line.right < run.colRight - Math.max(run.medianFontSize * 2, 16)
   ) {
@@ -1082,13 +1123,73 @@ function isLikelyHeadingText(text: string): boolean {
   );
 }
 
+function isEquationOrMidParagraphContinuation(
+  prevText: string,
+  currText: string,
+  currIndented: boolean,
+  prevEndsWithHyphen = false,
+): boolean {
+  if (prevEndsWithHyphen) {
+    return true;
+  }
+  if (currIndented) {
+    return false;
+  }
+  const prevClean = cleanInlineText(prevText);
+  const currClean = cleanInlineText(currText);
+  if (!prevClean || !currClean) {
+    return false;
+  }
+  const prevEndsColon = /[:\uff1a]$/u.test(prevClean);
+  const prevEnded = endsSentence(prevClean);
+
+  if (/^\p{Ll}/u.test(currClean)) {
+    if (!prevEnded || prevEndsColon) {
+      return true;
+    }
+    if (
+      /^(?:where|wherein|whereby|in\s+which|with|and|or|for\s+which|such\s+that|here|giving|yielding|assuming|denoting|representing)\b/u.test(
+        currClean,
+      )
+    ) {
+      return true;
+    }
+  }
+
+  if (
+    (!prevEnded || prevEndsColon) &&
+    /^(?:其中|式中|这里|在此)/u.test(currClean)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 function isLikelySectionHeading(text: string) {
   const value = cleanInlineText(text);
-  return (
-    value.length <= 80 &&
-    /^\d+(?:\.\d+)*\s+\p{Lu}/u.test(value) &&
-    !endsSentence(value)
-  );
+  if (
+    !value ||
+    value.length > 80 ||
+    endsSentence(value) ||
+    /[,，;；()[\]]/u.test(value)
+  ) {
+    return false;
+  }
+  const match = /^(\d+(?:\.\d+)*)\.?\s+(\p{Lu}[\p{L}\p{N}-]*)/u.exec(value);
+  if (!match) {
+    return false;
+  }
+  const firstWord = match[2];
+  if (
+    firstWord.length <= 1 ||
+    /^(?:MPa|GPa|kPa|Pa|Hz|kHz|MHz|GHz|nm|mm|cm|km|mA|mV|eV|meV|keV|MeV|GeV|mol|wt|vol|at|min|hr|hrs|sec|deg|ppm|ppb)$/u.test(
+      firstWord,
+    )
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function isLikelyArticleSectionLabel(text: string) {
@@ -1122,6 +1223,8 @@ function isLikelyStandaloneHeading(text: string) {
     value.length > 96 ||
     endsSentence(value) ||
     /[,，;；:：]/u.test(value) ||
+    /[.!?]\s+\S/u.test(value) ||
+    /[%()[\]]/u.test(value) ||
     isCollapsedContinuationStart(value)
   ) {
     return false;
@@ -1129,6 +1232,14 @@ function isLikelyStandaloneHeading(text: string) {
 
   const words = value.split(/\s+/).filter(Boolean);
   if (words.length > 10) {
+    return false;
+  }
+  const lastWord = words[words.length - 1] || "";
+  if (
+    /^(?:a|an|and|are|as|at|be|by|for|from|in|is|of|on|or|our|that|the|their|these|this|those|to|was|we|were|which|with)$/i.test(
+      lastWord,
+    )
+  ) {
     return false;
   }
   return /^(?:\d|\p{Lu}|[\u3400-\u9fff])/u.test(value);
@@ -1603,22 +1714,34 @@ function shouldStartNewParagraph(
 ) {
   const previousEndedSentence = endsSentence(previous.text);
   const currentStartsCandidate = startsParagraphCandidate(current.text);
-
-  if (
-    isLikelyArticleSectionLabel(previous.text) ||
-    isLikelySectionHeading(previous.text) ||
-    isLikelyArticleSectionLabel(current.text) ||
-    isLikelySectionHeading(current.text) ||
-    BULLET_ITEM_START_REGEX.test(current.text) ||
-    (previousEndedSentence && NUMBERED_ITEM_START_REGEX.test(current.text))
-  ) {
-    return true;
-  }
-
   const currIndentThreshold = Math.max(currMetrics.medianHeight * 0.5, 5);
   const currentIndented =
     current.left - currMetrics.colLeft > currIndentThreshold &&
     current.left - currMetrics.colLeft < currMetrics.colWidth * 0.45;
+
+  const isMidParagraphContinuation = isEquationOrMidParagraphContinuation(
+    previous.text,
+    current.text,
+    currentIndented,
+    /[A-Za-z]-$/u.test(previous.text.trim()),
+  );
+
+  if (
+    !isMidParagraphContinuation &&
+    (isLikelyArticleSectionLabel(previous.text) ||
+      isLikelySectionHeading(previous.text) ||
+      isLikelyArticleSectionLabel(current.text) ||
+      isLikelySectionHeading(current.text) ||
+      BULLET_ITEM_START_REGEX.test(current.text) ||
+      (previousEndedSentence && NUMBERED_ITEM_START_REGEX.test(current.text)))
+  ) {
+    return true;
+  }
+
+  if (isMidParagraphContinuation) {
+    return false;
+  }
+
   const prevShortThreshold = Math.max(
     prevMetrics.medianHeight * 2.2,
     prevMetrics.colWidth * 0.12,
@@ -1646,7 +1769,12 @@ function shouldStartNewParagraph(
   const largeGap =
     gap >
     currMetrics.normalLineGap + Math.max(currMetrics.medianHeight * 0.5, 4.5);
-  if (largeGap || (clearGap && (previousEndedSentence || previousShort))) {
+  const isMidSentenceGap =
+    !previousEndedSentence && !currentIndented && !previousShort;
+  if (
+    (largeGap && !isMidSentenceGap) ||
+    (clearGap && (previousEndedSentence || previousShort))
+  ) {
     return true;
   }
 
