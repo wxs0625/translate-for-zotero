@@ -421,10 +421,8 @@ const translate = <TranslateService["translate"]>async function (data) {
         }
       };
       const queueLatestResponse = () => {
-        if (parseFrame !== null) {
-          return;
-        }
-        parseFrame = setTimeout(emitLatestResponse, 0) as unknown as number;
+        cancelParseFrame();
+        emitLatestResponse();
       };
 
       xmlhttp.onprogress = (e: any) => {

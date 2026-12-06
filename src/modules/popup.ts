@@ -11,7 +11,7 @@ import { slice } from "../utils/str";
 
 export function updateReaderPopup(taskId?: string) {
   const popup = addon.data.popup.currentPopup;
-  if (!popup) {
+  if (!popup || !popup.isConnected) {
     return;
   }
   const enablePopup = getPref("enablePopup");
@@ -110,7 +110,11 @@ export function updateReaderPopup(taskId?: string) {
   }
 
   textarea.hidden = hidePopupTextarea || !hideTranslateButton;
-  textarea.value = task.result || task.raw;
+  const nextPopupText = task.result || task.raw;
+  const popupTextChanged = textarea.value !== nextPopupText;
+  if (popupTextChanged) {
+    textarea.value = nextPopupText;
+  }
   textarea.style.fontSize = `${getPref("fontSize")}px`;
   textarea.style.lineHeight = `${
     Number(getPref("lineHeight")) * Number(getPref("fontSize"))
@@ -124,7 +128,9 @@ export function updateReaderPopup(taskId?: string) {
     updateHidden(addToNoteButton, true);
   }
 
-  updatePopupSize(popup, textarea);
+  if (!textarea.hidden && popupTextChanged) {
+    updatePopupSize(popup, textarea);
+  }
 }
 
 export function buildReaderPopup(

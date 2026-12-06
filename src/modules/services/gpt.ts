@@ -793,11 +793,16 @@ const gptTranslate = async function (
         lastProgressResponse = currentResponse;
         return currentResponse;
       }
+      const prevLen = lastProgressResponse.length;
+      const prefixCheckLen = Math.min(64, prevLen);
       if (
         progressResponseMode === "cumulative" ||
-        currentResponse.startsWith(lastProgressResponse)
+        (currentResponse.length >= prevLen &&
+          (prefixCheckLen === 0 ||
+            currentResponse.slice(0, prefixCheckLen) ===
+              lastProgressResponse.slice(0, prefixCheckLen)))
       ) {
-        const chunk = currentResponse.slice(lastProgressResponse.length);
+        const chunk = currentResponse.slice(prevLen);
         progressResponseMode = "cumulative";
         lastProgressResponse = currentResponse;
         rawStreamResponse = currentResponse;
@@ -836,15 +841,13 @@ const gptTranslate = async function (
         buffer = "";
       }
 
-      if (isFinal) {
+      if (dataArray.length) {
         for (let i = 0; i < dataArray.length; i++) {
-          consumeStreamEvent(dataArray[i], true, i === dataArray.length - 1);
+          consumeStreamEvent(dataArray[i], isFinal, i === dataArray.length - 1);
         }
-      } else if (dataArray.length) {
-        for (const event of dataArray) {
-          pendingEvents.push(event);
+        if (!isFinal) {
+          emitResult(true);
         }
-        queueEventFlush();
       }
 
       if (isFinal && isSseStream && buffer.trim()) {
@@ -900,16 +903,18 @@ const gptTranslate = async function (
       if (e.target.timeout) {
         e.target.timeout = 0;
       }
-      const newResponse = readProgressChunk(e.target as XMLHttpRequest);
+      const xhrTarget = e.target as XMLHttpRequest;
+      const newResponse = readProgressChunk(xhrTarget);
       consumeChunk(newResponse, false);
-      commitCompleteProgressResponse(
-        getXhrResponseText(e.target as XMLHttpRequest),
-      );
+      const currentText = lastProgressResponse || getXhrResponseText(xhrTarget);
+      if (!isSseStream) {
+        commitCompleteProgressResponse(currentText);
+      }
 
-      preLength = getXhrResponseText(e.target as XMLHttpRequest).length;
+      preLength = currentText.length;
 
       if (!pendingEvents.length) {
-        emitResult(false);
+        emitResult(true);
       }
     };
 

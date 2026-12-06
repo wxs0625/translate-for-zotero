@@ -228,6 +228,39 @@ const translate = <TranslateService["translate"]>async function (data) {
   const translatedGroups: string[][] = paragraphChunkGroups.map((chunks) =>
     new Array<string>(chunks.length).fill(""),
   );
+  const completedGroups: boolean[][] = paragraphChunkGroups.map((chunks) =>
+    new Array<boolean>(chunks.length).fill(false),
+  );
+  const refreshHandler = addon.api.getTemporaryRefreshHandler({ task: data });
+  let lastEmittedPrefix = "";
+
+  const emitContiguousPrefix = () => {
+    if (!canCommit()) {
+      return;
+    }
+    const readyParagraphs: string[] = [];
+    outer: for (let p = 0; p < translatedGroups.length; p++) {
+      const readyChunks: string[] = [];
+      for (let c = 0; c < translatedGroups[p].length; c++) {
+        if (!completedGroups[p][c]) {
+          if (readyChunks.length) {
+            readyParagraphs.push(joinTranslatedParts(readyChunks));
+          }
+          break outer;
+        }
+        readyChunks.push(translatedGroups[p][c]);
+      }
+      if (readyChunks.length) {
+        readyParagraphs.push(joinTranslatedParts(readyChunks));
+      }
+    }
+    const nextPrefix = readyParagraphs.filter(Boolean).join("\n").trim();
+    if (nextPrefix && nextPrefix !== lastEmittedPrefix) {
+      lastEmittedPrefix = nextPrefix;
+      data.result = nextPrefix;
+      refreshHandler();
+    }
+  };
 
   let nextIdx = 0;
   const workerCount = Math.min(CNKI_CONCURRENCY, flatChunks.length);
@@ -243,6 +276,8 @@ const translate = <TranslateService["translate"]>async function (data) {
           return;
         }
         translatedGroups[job.paraIndex][job.chunkIndex] = translated;
+        completedGroups[job.paraIndex][job.chunkIndex] = true;
+        emitContiguousPrefix();
       }
     }),
   );

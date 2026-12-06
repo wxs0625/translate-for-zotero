@@ -2,7 +2,7 @@ import { config } from "../../package.json";
 import {
   renderMathInText,
   containsMath,
-  repairUnmatchedInlineDollars,
+  findUnclosedInlineDollarStart,
   hyphenateForWrap,
   normalizePlainText,
 } from "../utils/mathRenderer";
@@ -860,24 +860,24 @@ export class MathTextboxElement extends XULElementBase {
     const scrollToken = this._overlayScrollToken;
     overlay.className = "math-overlay";
     if (isOutputArea) {
-      const sourceElem =
-        (this._textbox as unknown as Element | null) ??
-        (this as unknown as Element);
-      const view = this.ownerDocument?.defaultView;
-      // Compute paddingBottom from the SOURCE element's current height.
-      // The source element (editable-text) height stays stable during
-      // streaming (only the overlay content grows), so this won't cause
-      // mid-stream jumps. When the user drags the resizer the source
-      // height changes — the ResizeObserver (set up below) fires and
-      // calls _showOverlay again to update paddingBottom in real time.
-      const computed = view?.getComputedStyle(sourceElem);
-      const baseBottom = computed?.paddingBottom
-        ? parseFloat(computed.paddingBottom)
-        : 6;
-      const sourceHeight = sourceElem?.getBoundingClientRect?.().height ?? 0;
-      const extraBottom = sourceHeight ? Math.round(sourceHeight / 4) : 0;
-      overlay.style.paddingBottom = `${baseBottom + extraBottom}px`;
-    } else {
+      if (isNewOverlay || !overlay.style.paddingBottom) {
+        const sourceElem =
+          (this._textbox as unknown as Element | null) ??
+          (this as unknown as Element);
+        const view = this.ownerDocument?.defaultView;
+        // Compute paddingBottom once when the overlay is created; subsequent
+        // height changes on sourceElem are handled by _sourceResizeObserver
+        // without forcing synchronous getComputedStyle + getBoundingClientRect
+        // reflows on every streaming chunk.
+        const computed = view?.getComputedStyle(sourceElem);
+        const baseBottom = computed?.paddingBottom
+          ? parseFloat(computed.paddingBottom)
+          : 6;
+        const sourceHeight = sourceElem?.getBoundingClientRect?.().height ?? 0;
+        const extraBottom = sourceHeight ? Math.round(sourceHeight / 4) : 0;
+        overlay.style.paddingBottom = `${baseBottom + extraBottom}px`;
+      }
+    } else if (overlay.style.paddingBottom) {
       overlay.style.paddingBottom = "";
     }
     // Only capture/restore selection when there is an active selection.
@@ -982,22 +982,38 @@ export class MathTextboxElement extends XULElementBase {
         this._value.length > this._lastRenderedValue.length
       ) {
         const deltaValue = this._value.slice(this._lastRenderedValue.length);
+        // If only newline(s) and horizontal whitespace have arrived since the
+        // last rendered prefix, no new visible paragraph content exists yet;
+        // hold the break in deltaValue until the first character of the next
+        // paragraph arrives instead of triggering a full-document re-render.
+        if (
+          /^(?:\r\n|\n|\r|\\r\\n|\\n(?![a-z])|\\r(?![a-z])|[ \t])+$/.test(
+            deltaValue,
+          ) &&
+          STREAM_RENDER_NEWLINE_REGEX.test(deltaValue)
+        ) {
+          STREAM_RENDER_NEWLINE_REGEX.lastIndex = 0;
+          finishOverlayUpdate(false);
+          return;
+        }
+        STREAM_RENDER_NEWLINE_REGEX.lastIndex = 0;
         const stableLength = this._getStableOutputAppendLength(
           deltaValue,
           flushOutputTail,
         );
-        if (stableLength > 0) {
-          const stableDelta = deltaValue.slice(0, stableLength);
-          if (this._appendRenderedOutputDelta(overlay, stableDelta)) {
-            this._lastRenderedValue += stableDelta;
-            finishOverlayUpdate(false);
-            return;
-          }
+        if (stableLength <= 0) {
+          // The new tail after _lastRenderedValue is still an unclosed
+          // construct (e.g. an unclosed $formula or \command{...); hold it
+          // until more tokens arrive or flushOutputRender runs.
+          finishOverlayUpdate(false);
+          return;
         }
-        // When stableLength <= 0 or incremental append failed, fall
-        // through to full re-render. During flush, this ensures trailing
-        // content (e.g. \n) is rendered instead of being silently
-        // dropped because it looks like an incomplete LaTeX command.
+        const stableDelta = deltaValue.slice(0, stableLength);
+        if (this._appendRenderedOutputDelta(overlay, stableDelta)) {
+          this._lastRenderedValue += stableDelta;
+          finishOverlayUpdate(false);
+          return;
+        }
       }
 
       // Determine how much of the value is safe to render. During
@@ -1169,27 +1185,24 @@ export class MathTextboxElement extends XULElementBase {
 
   private _getStableOutputRenderLength(text: string): number {
     const value = String(text || "");
-    const tail = value.slice(-240);
+    if (!value) {
+      return 0;
+    }
+    const unclosedDollarStart = findUnclosedInlineDollarStart(value);
+    const scanEnd =
+      unclosedDollarStart >= 0 ? unclosedDollarStart : value.length;
+    const scannedValue = value.slice(0, scanEnd);
+    const tail = scannedValue.slice(-240);
     const localUnclosedIndex = this._findUnclosedRenderTailStart(tail);
     if (localUnclosedIndex < 0) {
-      return value.length;
+      return scanEnd;
     }
-    return Math.max(0, value.length - tail.length + localUnclosedIndex);
+    return Math.max(0, scannedValue.length - tail.length + localUnclosedIndex);
   }
 
   private _findUnclosedRenderTailStart(tail: string): number {
     const patterns: { regex: RegExp; skipPrefix?: boolean }[] = [
       {
-        // Generic: any trailing backslash construct may still grow in the
-        // next streamed chunk, so it is held back until flush: a lone
-        // trailing backslash, an escaped single char (\%, \$, \&), or a
-        // command name (complete or not, optionally with an unclosed
-        // brace argument). Even sequences that look like literal escapes
-        // (\n, \r, \t) are held: the next chunk could extend them into a
-        // real command (\neq, \nu, \rho, \text…), and rendering them
-        // early shows raw/partial LaTeX that the final full render then
-        // normalizes away — shifting the layout/font of already-output
-        // text. The cost is only a one-chunk display delay.
         regex: /\\(?:$|[^A-Za-z]|[A-Za-z]*\s*(?:\{[^{}]*)?)$/u,
       },
       { regex: /[_^]\s*(?:\{[^{}]*)?$/u },
@@ -1198,45 +1211,13 @@ export class MathTextboxElement extends XULElementBase {
       { regex: /&(?:#\d{0,8}|#x[0-9a-fA-F]{0,8}|[a-zA-Z]{0,12})?$/u },
     ];
     let earliest = -1;
-    const dollarIndices: number[] = [];
-    for (let i = 0; i < tail.length; i++) {
-      // Fullwidth dollar signs (\uFF04/\uFE69) are converted to $ by the
-      // render pipeline, so count them as delimiters too.
-      if (tail[i] !== "$" && tail[i] !== "\uFF04" && tail[i] !== "\uFE69") {
-        continue;
-      }
-      let slashCount = 0;
-      for (let j = i - 1; j >= 0 && tail[j] === "\\"; j--) {
-        slashCount += 1;
-      }
-      if (slashCount % 2 === 0) {
-        dollarIndices.push(i);
-      }
-    }
-    if (dollarIndices.length % 2 === 1) {
-      const lastDollar = dollarIndices[dollarIndices.length - 1];
-      const afterLastDollar = tail.slice(lastDollar + 1);
-      // If the trailing unmatched $ is already followed by a newline or CJK prose
-      // outside \text{...}, it is an orphan $ rather than an unclosed streamed formula.
-      const afterWithoutTextCmd = afterLastDollar.replace(
-        /\\(?:text|mathrm|mathit|mathbf|mathbb|mathsf|textbf|ce|ch)\s*\{(?:[^{}]|\{[^{}]*\})*\}/g,
-        "",
-      );
-      const alreadyProse =
-        afterLastDollar.includes("\n") ||
-        /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\u3001-\u3011\uff01\uff08\uff09\uff0c\uff1a\uff1b\uff1f]/u.test(
-          afterWithoutTextCmd,
-        );
-      if (!alreadyProse) {
-        earliest = lastDollar;
-      }
+    const unclosedDollar = findUnclosedInlineDollarStart(tail);
+    if (unclosedDollar >= 0) {
+      earliest = unclosedDollar;
     }
     const slashIndex = tail.lastIndexOf("\\");
     if (slashIndex >= 0) {
       const commandPrefix = tail.slice(slashIndex + 1);
-      // Ignore literal escape sequences (\\n, \\r, \\t, etc.) that
-      // _normalizeRenderSource will convert to newlines/whitespace —
-      // they are not incomplete LaTeX commands.
       const isLiteralEscape = /^(?:r\\n|n|r|t)(?![a-z])/i.test(commandPrefix);
       if (
         !isLiteralEscape &&
@@ -1266,34 +1247,14 @@ export class MathTextboxElement extends XULElementBase {
       return false;
     }
     const tail = prefix.slice(-180);
-    // Any trailing backslash construct — a command being typed (complete
-    // or not, optionally with trailing whitespace or an unclosed brace
-    // argument), an escaped char, or a lone backslash — may still grow in
-    // the next streamed chunk (\n -> \neq, \t -> \text{...}, \r -> \rho),
-    // so treat it as incomplete. It renders on the next chunk or at flush;
-    // the cost is only a one-chunk display delay, while rendering it early
-    // shows raw LaTeX that the final render normalizes away (layout/font
-    // jumps of already-output text).
     if (/\\(?:$|[^A-Za-z]|[A-Za-z]*\s*(?:\{[^{}]*)?)$/.test(tail)) {
       return false;
     }
     if (/[_^]\s*(?:\{[^{}]*)?$/.test(tail)) {
       return false;
     }
-    if (/(?<!\\)[$\uFF04\uFE69][^$\uFF04\uFE69]*$/.test(tail)) {
-      const rawDollars = (prefix.match(/(?<!\\)[$\uFF04\uFE69]/g) || []).length;
-      if (rawDollars % 2 === 1) {
-        const repairedPrefix = repairUnmatchedInlineDollars(
-          prefix.replace(/\uFF04|\uFE69/g, "$"),
-        );
-        const repairedTail = repairedPrefix.slice(-180);
-        if (/(?<!\\)\$[^$]*$/.test(repairedTail)) {
-          const dollars = (repairedPrefix.match(/(?<!\\)\$/g) || []).length;
-          if (dollars % 2 === 1) {
-            return false;
-          }
-        }
-      }
+    if (findUnclosedInlineDollarStart(prefix) >= 0) {
+      return false;
     }
     if (/<(?:\/?\w+|\/?\w+\s[^>]*)?$/.test(tail)) {
       return false;
@@ -1350,11 +1311,6 @@ export class MathTextboxElement extends XULElementBase {
       (!hasPendingParagraphContent &&
         STREAM_RENDER_TRAILING_NEWLINE_REGEX.test(this._lastRenderedValue));
     const plainAppendValue = deltaValue.slice(leadingBreakLength);
-    if (!startsNewParagraph && /^[ \t]*[_^]/.test(plainAppendValue)) {
-      // A streamed script belongs to the preceding token (for example
-      // `85` followed by `^{\circ}`), so render the paragraph with context.
-      return false;
-    }
     const previousParagraphStart = this._getLastOutputParagraphStart(
       this._lastRenderedValue,
     );
@@ -1365,30 +1321,49 @@ export class MathTextboxElement extends XULElementBase {
       /[ \t]+$/.exec(previousParagraphSource)?.[0] ?? "";
     const deltaLeadingSpace = /^[ \t]+/.exec(deltaValue)?.[0] ?? "";
     const boundarySpace = previousTrailingSpace + deltaLeadingSpace;
-    // Fast path for plain text without math/LaTeX: append directly as
-    // a text node without going through renderMathInText.  This covers
-    // both CJK and Latin/numeric output, avoiding a full re-render on
-    // every streaming tick for short text that has no math.
-    // However, if the delta contains newline characters (actual \n or
-    // escaped \\n), we must NOT use this fast path — renderMathInText
-    // converts \n to <br> and splits into separate zp-paragraph
-    // elements, while a text node would collapse \n to whitespace
-    // (white-space: normal). This mismatch causes a visible layout
-    // shift when flushOutputRender does a full re-render.
     const hasNewlineInDelta =
       STREAM_RENDER_NEWLINE_REGEX.test(plainAppendValue);
     STREAM_RENDER_NEWLINE_REGEX.lastIndex = 0;
+
+    const rebuildCurrentParagraphInPlace = (): boolean => {
+      if (startsNewParagraph || hasNewlineInDelta) {
+        return false;
+      }
+      const rebuiltParagraphs = this._createRenderedOutputParagraphs(
+        previousParagraphSource + deltaValue,
+      );
+      if (
+        rebuiltParagraphs.length === 1 &&
+        !rebuiltParagraphs[0].querySelector(".katex-error")
+      ) {
+        lastParagraph.innerHTML = rebuiltParagraphs[0].innerHTML;
+        return true;
+      }
+      return false;
+    };
+
+    if (!startsNewParagraph && /^[ \t]*[_^]/.test(plainAppendValue)) {
+      // A streamed script belongs to the preceding token (for example
+      // `\text{N}` followed by `_2`), so re-render only the current paragraph.
+      return rebuildCurrentParagraphInPlace();
+    }
+
+    const lastNodeText =
+      !startsNewParagraph && lastParagraph.lastChild?.nodeType === 3
+        ? lastParagraph.lastChild.nodeValue || ""
+        : "";
+    const needsBoundarySpace =
+      !startsNewParagraph &&
+      !!previousTrailingSpace &&
+      !/[ \t]$/.test(lastNodeText);
+    const effectivePlainAppend =
+      (needsBoundarySpace ? previousTrailingSpace : "") + plainAppendValue;
+
     if (
-      plainAppendValue.length > 0 &&
-      !boundarySpace &&
+      effectivePlainAppend.length > 0 &&
       !hasNewlineInDelta &&
-      !containsMath(plainAppendValue) &&
-      // A macron at the delta start combines with the previous chunk's
-      // last letter in the final render (x + ˉ → x\textsuperscript{-});
-      // re-render with full context instead of appending it standalone.
+      !containsMath(effectivePlainAppend) &&
       !/^(?:\u00AF|\u02C9|\u0304)/.test(plainAppendValue) &&
-      // Two adjacent minus signs merge into one during final normalization
-      // (−− → −); re-render with context instead of appending.
       !(
         previousParagraphSource.endsWith("\u2212") &&
         plainAppendValue.startsWith("\u2212")
@@ -1404,23 +1379,13 @@ export class MathTextboxElement extends XULElementBase {
         targetParagraph.className = "zp-paragraph";
         overlay.appendChild(targetParagraph);
       }
-      // Normalize exactly like the final render: escapeHtml applies
-      // hyphenateForWrap(normalizePlainText(text)). Streaming must show
-      // the same text the completion render produces, otherwise raw LaTeX
-      // (\textbf{}, ~, \\, …) appears during output and the layout/font
-      // of already-output text jumps when the translation completes.
-      const normalizedAppendValue = normalizePlainText(plainAppendValue);
+      const normalizedAppendValue = normalizePlainText(effectivePlainAppend);
       if (
         normalizedAppendValue.includes("\n") ||
         normalizedAppendValue.includes("\\") ||
         normalizedAppendValue.includes("$")
       ) {
-        // Normalization introduced paragraph breaks (e.g. \\ or \newline),
-        // leftover LaTeX markup (e.g. \textsuperscript{...}), or a dollar
-        // sign that may belong to a citation split across chunk boundaries
-        // ($1, … 2$ becomes superscripts in the final render); fall back
-        // to a full re-render so it renders correctly with context.
-        return false;
+        return rebuildCurrentParagraphInPlace();
       }
       const hyphenatedValue = hyphenateForWrap(normalizedAppendValue);
       const lastNode = targetParagraph.lastChild;
@@ -1435,21 +1400,12 @@ export class MathTextboxElement extends XULElementBase {
     }
     const newParagraphs = this._createRenderedOutputParagraphs(deltaValue);
     if (!newParagraphs.length) {
-      // The delta normalizes to no visible content (e.g. a bare \n which
-      // _normalizeRenderSource converts to a newline, then filters out
-      // as an empty paragraph). Previously this returned true, which
-      // updated _lastRenderedValue without touching the DOM — causing a
-      // desync where subsequent appends could not detect the gap and
-      // content after \n appeared stuck. Return false so the caller
-      // performs a full re-render that correctly normalizes the value.
-      return false;
+      return rebuildCurrentParagraphInPlace();
     }
     if (
       newParagraphs.some((paragraph) => paragraph.querySelector(".katex-error"))
     ) {
-      // The delta may only be invalid without its preceding token. Let the
-      // caller re-render the current paragraph instead of preserving red TeX.
-      return false;
+      return rebuildCurrentParagraphInPlace();
     }
 
     let startIndex: number;

@@ -5,6 +5,8 @@ import {
   registerPrefsWindow,
 } from "./modules/preferenceWindow";
 import {
+  cleanupReaderTabPanels,
+  onReaderTabChange,
   registerReaderTabPanel,
   updateReaderTabPanels,
 } from "./modules/tabpanel";
@@ -113,7 +115,7 @@ async function onStartup() {
 
   registerShortcuts();
 
-  registerNotify(["item"]);
+  registerNotify(["item", "tab"]);
 
   registerPrefsWindow();
 
@@ -205,6 +207,7 @@ async function onMainWindowUnload(win: Window): Promise<void> {
 
 function onShutdown(): void {
   clearConcatAutoTranslateTimer();
+  cleanupReaderTabPanels();
   ztoolkit.unregisterAll();
   Zotero.getMainWindows().forEach((win) => {
     onMainWindowUnload(win);
@@ -245,13 +248,27 @@ function onNotify(
         { noDisplay: true },
       );
     }
-  } else if (type === "tab" && ["select", "add", "close"].includes(event)) {
-    clearConcatAutoTranslateTimer();
-    lastAutoTranslateTaskKey = "";
-    if (addon.data.translate.concatKey || addon.data.translate.concatCheckbox) {
-      addon.data.translate.concatKey = false;
-      addon.data.translate.concatCheckbox = false;
-      addon.hooks.onReaderTabPanelRefresh();
+  } else if (
+    type === "tab" &&
+    ["select", "add", "close", "load"].includes(event)
+  ) {
+    if (["select", "add", "close"].includes(event)) {
+      clearConcatAutoTranslateTimer();
+      lastAutoTranslateTaskKey = "";
+      if (
+        addon.data.translate.concatKey ||
+        addon.data.translate.concatCheckbox
+      ) {
+        addon.data.translate.concatKey = false;
+        addon.data.translate.concatCheckbox = false;
+        addon.hooks.onReaderTabPanelRefresh();
+      }
+    }
+    if (["select", "load"].includes(event)) {
+      onReaderTabChange(
+        ids.map((id) => String(id)),
+        extraData,
+      );
     }
   } else {
     return;

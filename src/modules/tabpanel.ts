@@ -7,12 +7,16 @@ import { isWindowAlive } from "../utils/window";
 import { services } from "./services";
 
 let paneKey = "";
-let pinnedBody: HTMLElement | null = null;
-let lockedItemDetails: HTMLElement | null = null;
+const pinnedBodies = new WeakSet<HTMLElement>();
+const lockedItemDetailsSet = new Set<HTMLElement>();
 const hookedItemDetails = new WeakSet<HTMLElement>();
+const originalScrollToPaneMap = new WeakMap<
+  HTMLElement,
+  (paneID: string, ...args: any[]) => any
+>();
 let suppressPaneHookDepth = 0;
-const scheduledPinTimers = new WeakMap<HTMLElement, number[]>();
-const scheduledMaximizeTimers = new WeakMap<HTMLElement, number[]>();
+const scheduledSyncTimers = new WeakMap<HTMLElement, number[]>();
+const aligningViewItems = new WeakSet<HTMLElement>();
 const detailsScrollbarStyleState = new WeakMap<
   HTMLElement,
   {
@@ -23,6 +27,20 @@ const detailsScrollbarStyleState = new WeakMap<
   }
 >();
 
+interface BodyLayoutObserverState {
+  resizeObserver: ResizeObserver | null;
+  viewItem: HTMLElement | null;
+  onScroll: () => void;
+  rafId: number | null;
+  observedNodes: Set<Element>;
+}
+
+const bodyLayoutObservers = new Map<HTMLElement, BodyLayoutObserverState>();
+
+const MIN_VIEW_HEIGHT = 120;
+const MIN_PANEL_HEIGHT = 120;
+const SYNC_DELAYS_MS = [0, 50, 150, 350];
+
 const verticalScrollKeys = new Set([
   "ArrowUp",
   "ArrowDown",
@@ -32,6 +50,34 @@ const verticalScrollKeys = new Set([
   "End",
   " ",
 ]);
+
+function parsePx(value: string | null | undefined): number {
+  const num = parseFloat(value || "0");
+  return Number.isFinite(num) ? num : 0;
+}
+
+function getVerticalChrome(
+  elem: Element | null,
+  win: Window | null,
+  includeMargin = false,
+): number {
+  if (!elem || !win) {
+    return 0;
+  }
+  const style = win.getComputedStyle(elem);
+  if (!style) {
+    return 0;
+  }
+  let total =
+    parsePx(style.paddingTop) +
+    parsePx(style.paddingBottom) +
+    parsePx(style.borderTopWidth) +
+    parsePx(style.borderBottomWidth);
+  if (includeMargin) {
+    total += parsePx(style.marginTop) + parsePx(style.marginBottom);
+  }
+  return total;
+}
 
 function isEditableTarget(target: EventTarget | null) {
   const elem = target as HTMLElement | null;
@@ -66,6 +112,83 @@ function getParentElement(elem: Element | null): Element | null {
     return (root as ShadowRoot).host;
   }
   return null;
+}
+
+function isReaderDetails(details: HTMLElement | null): boolean {
+  if (!details) {
+    return false;
+  }
+  const tabType =
+    (details as any).tabType || details.getAttribute("tabType") || "";
+  return tabType === "reader";
+}
+
+function getDetailsTabID(details: HTMLElement | null): string {
+  if (!details) {
+    return "";
+  }
+  return String((details as any).tabID || details.dataset?.tabId || "");
+}
+
+function isBodyVisibleInActiveReaderTab(body: HTMLElement): boolean {
+  if (!body.isConnected) {
+    return false;
+  }
+  const details = body.closest("item-details") as HTMLElement | null;
+  if (!details || !details.isConnected || !isReaderDetails(details)) {
+    return false;
+  }
+  const section = body.closest(
+    "item-pane-custom-section",
+  ) as HTMLElement | null;
+  if (!section || section.hidden) {
+    return false;
+  }
+
+  const contextPane = details.closest(
+    "context-pane, item-pane, #zotero-context-pane, #zotero-context-pane-inner",
+  ) as HTMLElement | null;
+  if (
+    (details as any)._collapsed ||
+    contextPane?.getAttribute("collapsed") === "true" ||
+    (contextPane as any)?.collapsed === true
+  ) {
+    return false;
+  }
+
+  const deck = details.parentElement as any;
+  if (
+    deck &&
+    "selectedPanel" in deck &&
+    deck.selectedPanel &&
+    deck.selectedPanel !== details
+  ) {
+    return false;
+  }
+
+  const win = body.ownerDocument?.defaultView as any;
+  const zoteroTabs = win?.Zotero_Tabs;
+  const detailsTabID = getDetailsTabID(details);
+  if (
+    zoteroTabs?.selectedID &&
+    detailsTabID &&
+    zoteroTabs.selectedID !== detailsTabID
+  ) {
+    return false;
+  }
+
+  const viewItem = details.querySelector(
+    ".zotero-view-item",
+  ) as HTMLElement | null;
+  if (!viewItem) {
+    return false;
+  }
+  const viewRect = viewItem.getBoundingClientRect();
+  return (
+    viewItem.clientHeight >= MIN_VIEW_HEIGHT &&
+    viewRect.height >= MIN_VIEW_HEIGHT &&
+    viewRect.width > 0
+  );
 }
 
 function canElementConsumeWheel(elem: HTMLElement, deltaY: number) {
@@ -176,10 +299,11 @@ function toggleDetailsScrollbarVisibility(
 }
 
 function lockItemDetailsScroll(details: HTMLElement) {
-  if (lockedItemDetails === details) {
+  if (lockedItemDetailsSet.has(details)) {
+    // Re-apply styles in case Zotero reset inline overflow on re-render
+    toggleDetailsScrollbarVisibility(details, true);
     return;
   }
-  unlockItemDetailsScroll();
   toggleDetailsScrollbarVisibility(details, true);
   details.addEventListener("wheel", onPreventVerticalWheel, {
     passive: false,
@@ -190,19 +314,18 @@ function lockItemDetailsScroll(details: HTMLElement) {
     passive: false,
     capture: true,
   });
-  lockedItemDetails = details;
+  lockedItemDetailsSet.add(details);
 }
 
-function unlockItemDetailsScroll() {
-  if (!lockedItemDetails) {
+function unlockItemDetailsScroll(details: HTMLElement | null) {
+  if (!details || !lockedItemDetailsSet.has(details)) {
     return;
   }
-  const details = lockedItemDetails;
   details.removeEventListener("wheel", onPreventVerticalWheel, true);
   details.removeEventListener("keydown", onPreventVerticalKeydown, true);
   details.removeEventListener("touchmove", onPreventTouchMove, true);
   toggleDetailsScrollbarVisibility(details, false);
-  lockedItemDetails = null;
+  lockedItemDetailsSet.delete(details);
 }
 
 function isAllowedHeaderTarget(target: HTMLElement | null) {
@@ -226,6 +349,9 @@ function isAllowedHeaderTarget(target: HTMLElement | null) {
 function keepSectionExpanded(body: HTMLElement) {
   const section = body.closest(
     "item-pane-custom-section",
+  ) as HTMLElement | null;
+  const collapsible = section?.querySelector(
+    "collapsible-section",
   ) as HTMLElement | null;
   const head = section?.querySelector(".head") as HTMLElement | null;
   if (!section || !head) {
@@ -260,10 +386,14 @@ function keepSectionExpanded(body: HTMLElement) {
     );
   }
 
-  // Keep this section permanently expanded.
+  // Keep this section permanently expanded and never capped by stale --open-height.
   section.classList.remove("collapsed");
   section.removeAttribute("collapsed");
   section.setAttribute("open", "true");
+  if (collapsible) {
+    collapsible.setAttribute("open", "true");
+    collapsible.style.removeProperty("--open-height");
+  }
 }
 
 function ensureHeaderPinIndicator(body: HTMLElement) {
@@ -285,7 +415,7 @@ function ensureHeaderPinIndicator(body: HTMLElement) {
         return;
       }
       ev.preventDefault();
-      applyPinnedState(body, pinnedBody !== body);
+      applyPinnedState(body, !pinnedBodies.has(body));
     });
   }
   let indicator = head.querySelector(
@@ -319,10 +449,186 @@ function ensureHeaderPinIndicator(body: HTMLElement) {
       }
       ev.preventDefault();
       ev.stopPropagation();
-      applyPinnedState(body, pinnedBody !== body);
+      applyPinnedState(body, !pinnedBodies.has(body));
     });
   }
   return indicator;
+}
+
+function alignTranslateSectionToTop(body: HTMLElement): boolean {
+  if (!isBodyVisibleInActiveReaderTab(body)) {
+    return false;
+  }
+  const details = body.closest("item-details") as HTMLElement | null;
+  const section = body.closest(
+    "item-pane-custom-section",
+  ) as HTMLElement | null;
+  const viewItem = details?.querySelector(
+    ".zotero-view-item",
+  ) as HTMLElement | null;
+  if (!details || !section || !viewItem) {
+    return false;
+  }
+
+  const viewRect = viewItem.getBoundingClientRect();
+  const sectionRect = section.getBoundingClientRect();
+  if (viewRect.height < MIN_VIEW_HEIGHT) {
+    return false;
+  }
+
+  const delta = sectionRect.top - viewRect.top;
+  const targetScrollTop = Math.max(0, Math.round(viewItem.scrollTop + delta));
+  const neededMinScrollHeight = Math.ceil(
+    targetScrollTop + viewItem.clientHeight,
+  );
+  const currentMinScrollHeight = parsePx(
+    viewItem.style.getPropertyValue("--min-scroll-height"),
+  );
+  if (Math.abs(currentMinScrollHeight - neededMinScrollHeight) >= 1) {
+    viewItem.style.setProperty(
+      "--min-scroll-height",
+      `${neededMinScrollHeight}px`,
+    );
+  }
+
+  if (
+    Math.abs(delta) >= 1 ||
+    Math.abs(viewItem.scrollTop - targetScrollTop) >= 1
+  ) {
+    aligningViewItems.add(viewItem);
+    try {
+      viewItem.scrollTop = targetScrollTop;
+    } finally {
+      aligningViewItems.delete(viewItem);
+    }
+  }
+  if (typeof (details as any)._lastScrollTop === "number") {
+    (details as any)._lastScrollTop = viewItem.scrollTop;
+  }
+  return true;
+}
+
+function syncTranslateSectionLayout(body: HTMLElement, forceAlign = false) {
+  if (!isBodyVisibleInActiveReaderTab(body)) {
+    return;
+  }
+  keepSectionExpanded(body);
+  ensureLayoutObservers(body);
+  const updated = onUpdateHeight({ body });
+  if (forceAlign || pinnedBodies.has(body)) {
+    alignTranslateSectionToTop(body);
+    if (updated) {
+      // Re-verify once after height update in case layout shifted section top
+      alignTranslateSectionToTop(body);
+    }
+  }
+}
+
+function scheduleFrameSync(body: HTMLElement, forceAlign = false) {
+  const state = bodyLayoutObservers.get(body);
+  const win = body.ownerDocument?.defaultView;
+  if (!state || !win?.requestAnimationFrame) {
+    syncTranslateSectionLayout(body, forceAlign);
+    return;
+  }
+  if (state.rafId !== null) {
+    if (!forceAlign) {
+      return;
+    }
+    win.cancelAnimationFrame(state.rafId);
+    state.rafId = null;
+  }
+  state.rafId = win.requestAnimationFrame(() => {
+    state.rafId = null;
+    syncTranslateSectionLayout(body, forceAlign);
+  });
+}
+
+function ensureLayoutObservers(body: HTMLElement) {
+  const details = body.closest("item-details") as HTMLElement | null;
+  const section = body.closest(
+    "item-pane-custom-section",
+  ) as HTMLElement | null;
+  const viewItem = details?.querySelector(
+    ".zotero-view-item",
+  ) as HTMLElement | null;
+  const head = section?.querySelector(".head") as HTMLElement | null;
+  if (!details || !section || !viewItem) {
+    return;
+  }
+
+  let state = bodyLayoutObservers.get(body);
+  if (state && state.viewItem !== viewItem) {
+    disconnectLayoutObservers(body);
+    state = undefined;
+  }
+
+  const win = body.ownerDocument?.defaultView as any;
+  if (!state) {
+    const onScroll = () => {
+      if (
+        aligningViewItems.has(viewItem) ||
+        !pinnedBodies.has(body) ||
+        !isBodyVisibleInActiveReaderTab(body)
+      ) {
+        return;
+      }
+      const viewRect = viewItem.getBoundingClientRect();
+      const sectionRect = section.getBoundingClientRect();
+      if (Math.abs(sectionRect.top - viewRect.top) >= 1) {
+        alignTranslateSectionToTop(body);
+        scheduleFrameSync(body, false);
+      }
+    };
+
+    const ResizeObserverCtor = win?.ResizeObserver;
+    const resizeObserver: ResizeObserver | null = ResizeObserverCtor
+      ? new ResizeObserverCtor(() => {
+          if (isBodyVisibleInActiveReaderTab(body)) {
+            scheduleFrameSync(body, false);
+          }
+        })
+      : null;
+
+    viewItem.addEventListener("scroll", onScroll, { passive: true });
+    state = {
+      resizeObserver,
+      viewItem,
+      onScroll,
+      rafId: null,
+      observedNodes: new Set<Element>(),
+    };
+    bodyLayoutObservers.set(body, state);
+  }
+
+  if (state.resizeObserver) {
+    const targets: Element[] = [viewItem, section];
+    if (head) {
+      targets.push(head);
+    }
+    for (const target of targets) {
+      if (!state.observedNodes.has(target)) {
+        state.resizeObserver.observe(target);
+        state.observedNodes.add(target);
+      }
+    }
+  }
+}
+
+function disconnectLayoutObservers(body: HTMLElement) {
+  const state = bodyLayoutObservers.get(body);
+  if (!state) {
+    return;
+  }
+  if (state.rafId !== null) {
+    const win = body.ownerDocument?.defaultView;
+    win?.cancelAnimationFrame?.(state.rafId);
+    state.rafId = null;
+  }
+  state.resizeObserver?.disconnect();
+  state.viewItem?.removeEventListener("scroll", state.onScroll);
+  state.observedNodes.clear();
+  bodyLayoutObservers.delete(body);
 }
 
 function applyPinnedState(body: HTMLElement, pinned: boolean) {
@@ -340,24 +646,27 @@ function applyPinnedState(body: HTMLElement, pinned: boolean) {
   }
   section?.toggleAttribute("data-translate-pinned", pinned);
   if (pinned) {
-    maximizeTranslateSection(body);
-    pinnedBody = body;
+    pinnedBodies.add(body);
     lockItemDetailsScroll(details);
-  } else if (pinnedBody === body) {
-    pinnedBody = null;
-    unlockItemDetailsScroll();
-    clearScheduledPin(body);
-    clearScheduledMaximize(body);
+    ensureLayoutObservers(body);
+    syncTranslateSectionLayout(body, true);
+  } else {
+    pinnedBodies.delete(body);
+    unlockItemDetailsScroll(details);
+    clearScheduledSync(body);
   }
 }
 
 function maximizeTranslateSection(body: HTMLElement) {
+  if (isBodyVisibleInActiveReaderTab(body)) {
+    syncTranslateSectionLayout(body, true);
+    return;
+  }
   const details = body.closest("item-details") as any;
   onUpdateHeight({ body });
-  // @ts-ignore 'item-details' is a custom element on Zotero
   suppressPaneHookDepth += 1;
   try {
-    details?.scrollToPane?.(paneKey || "translate");
+    details?.scrollToPane?.(paneKey || "translate", "instant");
   } finally {
     suppressPaneHookDepth = Math.max(0, suppressPaneHookDepth - 1);
   }
@@ -368,69 +677,121 @@ function ensurePaneSwitchUnlock(body: HTMLElement) {
   if (!details || hookedItemDetails.has(details)) {
     return;
   }
-  const original = (details as any).scrollToPane?.bind(details);
-  if (typeof original !== "function") {
+  const rawOriginal = (details as any).scrollToPane;
+  if (typeof rawOriginal !== "function") {
     return;
   }
+  const original = rawOriginal.bind(details);
   hookedItemDetails.add(details);
+  originalScrollToPaneMap.set(details, rawOriginal);
   (details as any).scrollToPane = (paneID: string, ...args: any[]) => {
+    if (!body.isConnected) {
+      return original(paneID, ...args);
+    }
     if (suppressPaneHookDepth === 0 && paneID) {
       const translatePaneID = paneKey || "translate";
       if (paneID === translatePaneID) {
         applyPinnedState(body, true);
-      } else if (pinnedBody) {
-        applyPinnedState(pinnedBody, false);
+        if (isBodyVisibleInActiveReaderTab(body)) {
+          return original(paneID, "instant");
+        }
+      } else if (pinnedBodies.has(body)) {
+        applyPinnedState(body, false);
       }
     }
     return original(paneID, ...args);
   };
 }
 
-function clearScheduledPin(body: HTMLElement) {
+function restorePaneSwitchHook(details: HTMLElement | null) {
+  if (!details || !hookedItemDetails.has(details)) {
+    return;
+  }
+  const rawOriginal = originalScrollToPaneMap.get(details);
+  if (rawOriginal) {
+    (details as any).scrollToPane = rawOriginal;
+    originalScrollToPaneMap.delete(details);
+  }
+  hookedItemDetails.delete(details);
+}
+
+function clearScheduledSync(body: HTMLElement) {
   const view = body.ownerDocument?.defaultView;
   const clearTimer = view?.clearTimeout?.bind(view) ?? clearTimeout;
-  const timers = scheduledPinTimers.get(body);
+  const timers = scheduledSyncTimers.get(body);
   if (!timers?.length) {
     return;
   }
   timers.forEach((id) => clearTimer(id));
-  scheduledPinTimers.delete(body);
+  scheduledSyncTimers.delete(body);
 }
 
-function clearScheduledMaximize(body: HTMLElement) {
+function scheduleSyncTranslateSection(body: HTMLElement) {
+  clearScheduledSync(body);
   const view = body.ownerDocument?.defaultView;
-  const clearTimer = view?.clearTimeout?.bind(view) ?? clearTimeout;
-  const timers = scheduledMaximizeTimers.get(body);
-  if (!timers?.length) {
-    return;
+  const setTimer = view?.setTimeout?.bind(view) ?? setTimeout;
+  scheduleFrameSync(body, false);
+  const timers = SYNC_DELAYS_MS.map(
+    (delay) =>
+      setTimer(() => {
+        if (!body.isConnected) {
+          clearScheduledSync(body);
+          return;
+        }
+        syncTranslateSectionLayout(body, false);
+      }, delay) as unknown as number,
+  );
+  scheduledSyncTimers.set(body, timers);
+}
+
+export function onReaderTabChange(
+  tabIDs: string[],
+  _extraData?: { [key: string]: any },
+) {
+  const activeTabID = tabIDs[0] || "";
+  for (const [paneUID, body] of panelBodies.entries()) {
+    if (!body.isConnected) {
+      continue;
+    }
+    const details = body.closest("item-details") as HTMLElement | null;
+    if (!isReaderDetails(details)) {
+      continue;
+    }
+    const detailsTabID = getDetailsTabID(details);
+    if (activeTabID && detailsTabID && detailsTabID !== activeTabID) {
+      continue;
+    }
+    keepSectionExpanded(body);
+    ensureLayoutObservers(body);
+    if (pinnedBodies.has(body) && details) {
+      lockItemDetailsScroll(details);
+    }
+    if (body.dataset.needsPanelRefresh === "true") {
+      delete body.dataset.needsPanelRefresh;
+      const panel = body.querySelector(
+        "translator-plugin-panel",
+      ) as TranslatorPanel | null;
+      if (panel && panel.item) {
+        panel.render();
+      } else {
+        (addon.data.panel.activePanels[paneUID] as any)?.();
+      }
+    }
+    scheduleSyncTranslateSection(body);
   }
-  timers.forEach((id) => clearTimer(id));
-  scheduledMaximizeTimers.delete(body);
 }
 
-function scheduleApplyPinnedState(body: HTMLElement, pinned: boolean) {
-  clearScheduledPin(body);
-  const view = body.ownerDocument?.defaultView;
-  const setTimer = view?.setTimeout?.bind(view) ?? setTimeout;
-  // Defer to keep pin state and icon in sync across startup/item switches.
-  const timers = [
-    setTimer(() => applyPinnedState(body, pinned), 0) as unknown as number,
-    setTimer(() => applyPinnedState(body, pinned), 200) as unknown as number,
-    setTimer(() => applyPinnedState(body, pinned), 500) as unknown as number,
-  ];
-  scheduledPinTimers.set(body, timers);
-}
-
-function scheduleMaximizeTranslateSection(body: HTMLElement) {
-  clearScheduledMaximize(body);
-  const view = body.ownerDocument?.defaultView;
-  const setTimer = view?.setTimeout?.bind(view) ?? setTimeout;
-  // Defer to let layout/pane registration settle before scrolling.
-  const timers = [
-    setTimer(() => maximizeTranslateSection(body), 0) as unknown as number,
-    setTimer(() => maximizeTranslateSection(body), 200) as unknown as number,
-  ];
-  scheduledMaximizeTimers.set(body, timers);
+export function cleanupReaderTabPanels() {
+  for (const body of [...panelBodies.values()]) {
+    clearScheduledSync(body);
+    disconnectLayoutObservers(body);
+    const details = body.closest("item-details") as HTMLElement | null;
+    applyPinnedState(body, false);
+    restorePaneSwitchHook(details);
+  }
+  for (const details of [...lockedItemDetailsSet]) {
+    unlockItemDetailsScroll(details);
+  }
 }
 
 export function registerReaderTabPanel() {
@@ -457,13 +818,19 @@ export function registerReaderTabPanel() {
       panel.item = item;
       panel.render();
       keepSectionExpanded(body);
+      ensureLayoutObservers(body);
+      const details = body.closest("item-details") as HTMLElement | null;
+      if (!isReaderDetails(details)) {
+        return;
+      }
       const nextItemID = String(item?.id || "");
       const prevItemID = body.dataset.itemID || "";
       if (!prevItemID || nextItemID !== prevItemID) {
         body.dataset.itemID = nextItemID;
         applyPinnedState(body, true);
-        scheduleApplyPinnedState(body, true);
-        scheduleMaximizeTranslateSection(body);
+        scheduleSyncTranslateSection(body);
+      } else if (pinnedBodies.has(body)) {
+        scheduleSyncTranslateSection(body);
       }
     },
     onItemChange,
@@ -511,9 +878,31 @@ async function openWindowPanel() {
 }
 
 export function updateReaderTabPanels() {
-  Object.values(addon.data.panel.activePanels).forEach((refresh: any) =>
-    refresh(),
-  );
+  let refreshedVisibleReaderPanel = false;
+  for (const [paneUID, body] of panelBodies.entries()) {
+    if (!body.isConnected) {
+      continue;
+    }
+    if (isBodyVisibleInActiveReaderTab(body)) {
+      refreshedVisibleReaderPanel = true;
+      delete body.dataset.needsPanelRefresh;
+      const panel = body.querySelector(
+        "translator-plugin-panel",
+      ) as TranslatorPanel | null;
+      if (panel && panel.item) {
+        panel.render();
+      } else {
+        (addon.data.panel.activePanels[paneUID] as any)?.();
+      }
+    } else {
+      body.dataset.needsPanelRefresh = "true";
+    }
+  }
+  if (!refreshedVisibleReaderPanel) {
+    Object.values(addon.data.panel.activePanels).forEach((refresh: any) =>
+      refresh(),
+    );
+  }
   const win = addon.data.panel.windowPanel;
   if (win && isWindowAlive(win)) {
     updateExtraPanel(win.document);
@@ -558,10 +947,13 @@ function onInit({ body, refresh }: { body: HTMLElement; refresh: () => void }) {
   keepSectionExpanded(body);
   ensureHeaderPinIndicator(body);
   ensurePaneSwitchUnlock(body);
-  // Pin and maximize on startup so the sidebar stays fixed and the panel opens at full height
-  applyPinnedState(body, true);
-  scheduleApplyPinnedState(body, true);
-  scheduleMaximizeTranslateSection(body);
+  ensureLayoutObservers(body);
+  const details = body.closest("item-details") as HTMLElement | null;
+  if (isReaderDetails(details)) {
+    // Pin and maximize on startup so the sidebar stays fixed and the panel opens at full height
+    applyPinnedState(body, true);
+    scheduleSyncTranslateSection(body);
+  }
 }
 
 function buildExtraPanel(doc: Document) {
@@ -719,19 +1111,16 @@ function onItemChange({
   setEnabled: (enabled: boolean) => void;
 }) {
   if (tabType !== "reader") {
-    if (pinnedBody && pinnedBody !== body) {
-      applyPinnedState(pinnedBody, false);
-    }
     applyPinnedState(body, false);
     setEnabled(false);
   } else {
+    setEnabled(true);
     keepSectionExpanded(body);
+    ensureLayoutObservers(body);
     applyPinnedState(body, true);
-    scheduleApplyPinnedState(body, true);
-    scheduleMaximizeTranslateSection(body);
+    scheduleSyncTranslateSection(body);
   }
   const nextItemID = String(item?.id || "");
-  const prevItemID = body.dataset.itemID || "";
   addon.data.translate.concatKey = false;
   addon.data.translate.concatCheckbox = false;
   addon.hooks.onReaderTabPanelRefresh();
@@ -763,18 +1152,70 @@ function updateExtraPanel(container: HTMLElement | Document) {
 function onDestroy(options: any) {
   const { body } = options;
   const paneUID = body.dataset.paneUid;
+  const details = body.closest("item-details") as HTMLElement | null;
+  clearScheduledSync(body);
+  disconnectLayoutObservers(body);
   applyPinnedState(body, false);
+  restorePaneSwitchHook(details);
   delete addon.data.panel.activePanels[paneUID];
   panelBodies.delete(paneUID);
 }
 
-function onUpdateHeight({ body }: { body: HTMLElement }) {
-  const details = body.closest("item-details");
-  const head = body.closest("item-pane-custom-section")?.querySelector(".head");
-  const heightKey = "--details-height";
+function onUpdateHeight({ body }: { body: HTMLElement }): boolean {
+  if (!isBodyVisibleInActiveReaderTab(body)) {
+    return false;
+  }
+  const details = body.closest("item-details") as HTMLElement | null;
+  const section = body.closest(
+    "item-pane-custom-section",
+  ) as HTMLElement | null;
+  const viewItem = details?.querySelector(
+    ".zotero-view-item",
+  ) as HTMLElement | null;
+  const collapsible = section?.querySelector(
+    "collapsible-section",
+  ) as HTMLElement | null;
+  const head = section?.querySelector(".head") as HTMLElement | null;
+  if (!viewItem || !section || !head) {
+    return false;
+  }
 
-  body?.style.setProperty(
-    heightKey,
-    `${details!.querySelector(".zotero-view-item")!.clientHeight - head!.clientHeight - 8}px`,
+  const viewHeight = viewItem.clientHeight;
+  const headRect = head.getBoundingClientRect();
+  const headHeight = headRect.height || head.clientHeight;
+  if (viewHeight < MIN_VIEW_HEIGHT || headHeight <= 0) {
+    return false;
+  }
+
+  const win = body.ownerDocument?.defaultView || null;
+  const viewStyle = win?.getComputedStyle(viewItem) || null;
+  const viewPaddingY = viewStyle
+    ? parsePx(viewStyle.paddingTop) + parsePx(viewStyle.paddingBottom)
+    : 0;
+  const sectionChromeY = getVerticalChrome(section, win, false);
+  const collapsibleStyle =
+    collapsible && win ? win.getComputedStyle(collapsible) : null;
+  const collapsibleChromeY = collapsible
+    ? getVerticalChrome(collapsible, win, false) +
+      parsePx(collapsibleStyle?.rowGap)
+    : 8;
+  const bodyChromeY = getVerticalChrome(body, win, true);
+
+  // Subtract 2px safety margin for subpixel / fractional DPI rounding
+  const availableHeight = Math.floor(
+    viewHeight -
+      viewPaddingY -
+      headHeight -
+      sectionChromeY -
+      collapsibleChromeY -
+      bodyChromeY -
+      2,
   );
+  const targetHeight = Math.max(MIN_PANEL_HEIGHT, availableHeight);
+  const nextValue = `${targetHeight}px`;
+  const heightKey = "--details-height";
+  if (body.style.getPropertyValue(heightKey) !== nextValue) {
+    body.style.setProperty(heightKey, nextValue);
+  }
+  return true;
 }

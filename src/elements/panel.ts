@@ -1259,7 +1259,6 @@ export class TranslatorPanel extends PluginCEBase {
     // does not change between chunks. Skip all of it and only update the
     // output field value, preserving scroll position.
     const fastPathTask = this._getActiveTextTask();
-    setSourceBackgroundColor();
     if (
       fastPathTask &&
       fastPathTask.status === "processing" &&
@@ -1302,6 +1301,8 @@ export class TranslatorPanel extends PluginCEBase {
       this._streamingTaskId = "";
     }
     // --- End streaming fast path ---
+
+    setSourceBackgroundColor();
 
     updateHidden("engine", "showSidebarEngine");
     updateHidden("language", "showSidebarLanguage");

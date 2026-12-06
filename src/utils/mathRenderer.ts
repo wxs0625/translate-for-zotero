@@ -697,6 +697,12 @@ function isAdjacentToBareLatex(before: string, after: string): boolean {
   return leftLatex.test(before) || rightLatex.test(after);
 }
 
+function isPrecededByBareLatex(before: string): boolean {
+  return /(?:\\(?:text|mathrm|mathit|mathbf|mathbb|mathsf|ce|ch)\s*\{(?:[^{}]|\{[^{}]*\})*\}(?:\s*[_^]\s*(?:\{(?:[^{}]|\{[^{}]*\})*\}|[A-Za-z0-9+-]+))*|[A-Za-z0-9]+\s*[_^]\s*(?:\{(?:[^{}]|\{[^{}]*\})*\}|[A-Za-z0-9]+))\s*$/.test(
+    before,
+  );
+}
+
 function repairInlineDollarsInLine(line: string): string {
   if (!line.includes("$")) {
     return line;
@@ -728,8 +734,12 @@ function repairInlineDollarsInLine(line: string): string {
   const validPairs = new Set<number>();
   let idx = 0;
   while (idx < dollars.length) {
+    const start = dollars[idx];
+    if (isPrecededByBareLatex(line.slice(0, start))) {
+      idx += 1;
+      continue;
+    }
     if (idx + 1 < dollars.length) {
-      const start = dollars[idx];
       const end = dollars[idx + 1];
       const candidate = line.slice(start + 1, end);
       if (isValidInlineMathContent(candidate)) {
@@ -765,6 +775,103 @@ function repairInlineDollarsInLine(line: string): string {
   }
   out += line.slice(cursor);
   return out;
+}
+
+export function findUnclosedInlineDollarStart(text: string): number {
+  if (!text || !/[$\uFF04\uFE69]/.test(text)) {
+    return -1;
+  }
+  const normalized = String(text).replace(/\uFF04|\uFE69/g, "$");
+
+  // Check for an unclosed $$ display-math block first.
+  const displayDelimiterRegex = /(?<!\\)\$\$/g;
+  let displayMatch: RegExpExecArray | null;
+  let displayCount = 0;
+  let lastDisplayPos = -1;
+  while ((displayMatch = displayDelimiterRegex.exec(normalized)) !== null) {
+    displayCount += 1;
+    lastDisplayPos = displayMatch.index;
+  }
+  if (displayCount % 2 === 1) {
+    return lastDisplayPos;
+  }
+
+  // Inline math $...$ never spans across a newline; inspect only the last line.
+  const lastNewline = normalized.lastIndexOf("\n");
+  const lineStart = lastNewline + 1;
+  const line = normalized.slice(lineStart);
+  if (!line.includes("$")) {
+    return -1;
+  }
+
+  const dollars: number[] = [];
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] !== "$") {
+      continue;
+    }
+    let slashCount = 0;
+    for (let j = i - 1; j >= 0 && line[j] === "\\"; j--) {
+      slashCount += 1;
+    }
+    if (slashCount % 2 === 1) {
+      continue;
+    }
+    if (line[i + 1] === "$" || (i > 0 && line[i - 1] === "$")) {
+      continue;
+    }
+    dollars.push(i);
+  }
+
+  if (!dollars.length) {
+    return -1;
+  }
+
+  let idx = 0;
+  while (idx < dollars.length) {
+    const start = dollars[idx];
+    if (isPrecededByBareLatex(line.slice(0, start))) {
+      // Stray closing $ attached to bare LaTeX (e.g. \text{N}_2$)
+      idx += 1;
+      continue;
+    }
+    if (idx + 1 < dollars.length) {
+      const end = dollars[idx + 1];
+      const candidate = line.slice(start + 1, end);
+      if (isValidInlineMathContent(candidate)) {
+        idx += 2;
+        continue;
+      }
+      // dollars[idx] did not pair with dollars[idx + 1]; treat dollars[idx] as an orphan $
+      idx += 1;
+      continue;
+    }
+
+    // idx === dollars.length - 1: the last $ on the line is unpaired so far.
+    const after = line.slice(start + 1);
+    const outsideCommands = stripTextLikeLatexCommands(after);
+    if (
+      /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\u3001-\u3011\uff01\uff08\uff09\uff0c\uff1a\uff1b\uff1f]/u.test(
+        outsideCommands,
+      ) ||
+      /[.?!]\s+[A-Za-z]/.test(outsideCommands) ||
+      /(?<!\\)%\s+[A-Za-z]{2,}/.test(outsideCommands)
+    ) {
+      return -1;
+    }
+    const plainWords = outsideCommands.match(/[A-Za-z]{2,}/g) || [];
+    if (
+      !/[\\_^=<>+*/-]/.test(outsideCommands) &&
+      (plainWords.length >= 3 ||
+        (plainWords.length >= 1 &&
+          /^\s*\d/.test(outsideCommands) &&
+          /\s/.test(outsideCommands.trim())))
+    ) {
+      return -1;
+    }
+    return lineStart + start;
+  }
+
+  return -1;
 }
 
 export function repairUnmatchedInlineDollars(text: string): string {
