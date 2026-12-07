@@ -4,6 +4,7 @@ import { getPref } from "./prefs";
 import { getServiceSecret } from "./secret";
 import { config } from "../../package.json";
 import Addon from "../addon";
+import { joinConcatenatedSegments } from "../modules/pdfParagraphs";
 
 export interface TranslateTask {
   /**
@@ -237,10 +238,7 @@ export function addTranslateTask(
       (getPref("enableConcatKey") && addon.data.translate.concatKey));
   const lastTask = getLastTranslateTask({ type: "text" });
   if (isConcatMode && lastTask) {
-    const concatRaw = [lastTask.raw, raw]
-      .map((part) => part.trim())
-      .filter((part) => part)
-      .join("\n");
+    const concatRaw = joinConcatenatedSegments(lastTask.raw, raw);
 
     // If the previous concat task is still streaming, switch to a new task so
     // stale stream callbacks can no longer write into the active output.

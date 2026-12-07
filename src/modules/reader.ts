@@ -428,11 +428,24 @@ export function getPdfSelectionTextFromStructuredPages(
         slices.some((s) => s.pageIndex === annotationPageIndex);
       if (matchesPage) {
         const extracted = extractParagraphsFromStructuredSlices(slices);
-        if (
-          extracted &&
-          (!fallback || getComparableScore(extracted, fallback) >= 0.85)
-        ) {
-          return extracted;
+        if (extracted) {
+          if (!fallback || getComparableScore(extracted, fallback) >= 0.85) {
+            return extracted;
+          }
+          // Zotero truncates annotation.text to the first 2 pages when a
+          // single selection spans 3+ pages. Validate against the first 2
+          // slices so the full multi-page structured extraction is preserved.
+          if (slices.length > 2) {
+            const firstTwoExtracted = extractParagraphsFromStructuredSlices(
+              slices.slice(0, 2),
+            );
+            if (
+              firstTwoExtracted &&
+              getComparableScore(firstTwoExtracted, fallback) >= 0.85
+            ) {
+              return extracted;
+            }
+          }
         }
       }
     }
@@ -582,9 +595,27 @@ async function restorePdfSelectionAsync(
       }
     };
 
-    await loadPage(pageIndex);
+    const pagesToLoad = new Set<number>([pageIndex]);
     if (cloneRectList((annotationPos as any)?.nextPageRects).length) {
-      await loadPage(pageIndex + 1);
+      pagesToLoad.add(pageIndex + 1);
+    }
+    const selectionRanges =
+      toLocalArray<any>(unwrapXray(view?._selectionRanges)) || [];
+    for (let i = 0; i < selectionRanges.length; i++) {
+      const sr = unwrapXray(selectionRanges[i]);
+      const pos = unwrapXray(sr?.position);
+      const srPageIndex =
+        typeof pos?.pageIndex === "number"
+          ? pos.pageIndex
+          : typeof sr?.pageIndex === "number"
+            ? sr.pageIndex
+            : undefined;
+      if (typeof srPageIndex === "number") {
+        pagesToLoad.add(srPageIndex);
+      }
+    }
+    for (const idx of pagesToLoad) {
+      await loadPage(idx);
     }
 
     const fromStructured = getPdfSelectionTextFromStructuredPages(

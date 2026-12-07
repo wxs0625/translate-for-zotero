@@ -1293,6 +1293,71 @@ function isCollapsedContinuationStart(text: string) {
   );
 }
 
+export function joinConcatenatedSegments(
+  previousText: string,
+  nextText: string,
+): string {
+  const prev = normalizeSelectedText(previousText);
+  const next = normalizeSelectedText(nextText);
+  if (!prev) {
+    return next;
+  }
+  if (!next) {
+    return prev;
+  }
+
+  const prevLines = prev
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const nextLines = next
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const prevLastLine = prevLines[prevLines.length - 1] || prev;
+  const nextFirstLine = nextLines[0] || next;
+
+  // Join hyphenated words split across page/column selections.
+  if (/[A-Za-z]-$/u.test(prevLastLine) && /^[a-z]/u.test(nextFirstLine)) {
+    return `${prev.slice(0, -1)}${next}`;
+  }
+
+  // Keep explicit list item starts on a new paragraph.
+  if (
+    BULLET_ITEM_START_REGEX.test(nextFirstLine) ||
+    NUMBERED_ITEM_START_REGEX.test(nextFirstLine)
+  ) {
+    return `${prev}\n${next}`;
+  }
+
+  const prevEnded = endsSentence(prevLastLine);
+  const prevHeading =
+    isLikelyArticleSectionLabel(prevLastLine) ||
+    isLikelySectionHeading(prevLastLine);
+  const midParagraphContinuation =
+    (!prevEnded && !prevHeading) ||
+    isEquationOrMidParagraphContinuation(
+      prevLastLine,
+      nextFirstLine,
+      false,
+      false,
+    );
+
+  if (midParagraphContinuation) {
+    const prevEndChar = prev[prev.length - 1] || "";
+    const nextStartChar = next[0] || "";
+    if (
+      CJK_EDGE_REGEX.test(prevEndChar) &&
+      CJK_EDGE_REGEX.test(nextStartChar)
+    ) {
+      return `${prev}${next}`;
+    }
+    return `${prev} ${next}`;
+  }
+
+  return `${prev}\n${next}`;
+}
+
 export function normalizeParagraphLineBreaks(text: string) {
   return normalizeSelectedText(text)
     .replace(/[ \t]+\n/g, "\n")

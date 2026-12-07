@@ -3,9 +3,9 @@
     "zoteropdftranslate@euclpts.com": {
       "updates": [
         {
-          "version": "6.2.13",
-          "update_link": "https://github.com/wxs0625/translate-for-zotero/releases/download/v6.2.13/translate-for-zotero.xpi",
-          "update_hash": "sha512:1ab5d87c87dea5c1757ea3b4590862679dedd996dd35cb91b903c29529f4f54d21b9d0786206eb62998c9479f3798e3da97734e85e8b949a8106333c5bcd2c21",
+          "version": "6.2.14",
+          "update_link": "https://github.com/wxs0625/translate-for-zotero/releases/download/v6.2.14/translate-for-zotero.xpi",
+          "update_hash": "sha512:010c06e19d66ae569b673b5d3e2f85f8d8c95dee45398d4d6d67e8f9d6c728f38f5b4e13992d7e7216cc5445ec6b96c5c706ac78e07c9e62ae97962ac2452f17",
           "applications": {
             "zotero": {
               "strict_min_version": "6.9.9",
